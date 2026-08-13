@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 
@@ -21,12 +22,15 @@ from funding_scanner.universe import MarketUniverseManager
 @pytest.mark.asyncio
 async def test_network_free_funding_scanner_vertical_slice(tmp_path: Path) -> None:
     providers = fake_provider_bundle_with_btc_on_two_venues()
-    config = scanner_config(
-        fee_overrides={
-            "binance": Decimal("0.0005"),
-            "hyperliquid": Decimal("0.0002"),
-        },
-        history_path=tmp_path / "funding-history.jsonl",
+    config = replace(
+        scanner_config(
+            fee_overrides={
+                "binance": Decimal("0.0005"),
+                "hyperliquid": Decimal("0.0002"),
+            },
+            history_path=tmp_path / "funding-history.jsonl",
+        ),
+        liquidity_policy="show",
     )
 
     universe_manager = MarketUniverseManager(

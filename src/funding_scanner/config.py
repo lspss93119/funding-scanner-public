@@ -33,6 +33,7 @@ class ScannerConfig:
     show_all_pairs: bool = False
     show_unknown_fee: bool = True
     reference_notional_usd: Decimal = Decimal("5000")
+    liquidity_policy: str = "exclude"
     funding_time_tolerance: timedelta | None = None
     max_entry_basis: Decimal | None = None
     require_same_settlement_asset: bool = False
@@ -167,6 +168,7 @@ def _merge(toml: Mapping[str, Any], cli: Mapping[str, Any]) -> dict[str, Any]:
         "show_all_pairs": False,
         "show_unknown_fee": True,
         "reference_notional_usd": Decimal("5000"),
+        "liquidity_policy": "exclude",
         "funding_time_tolerance_minutes": None,
         "max_entry_basis": None,
         "require_same_settlement_asset": False,
@@ -233,6 +235,9 @@ def load_config(argv: Sequence[str] = ()) -> ScannerConfig:
     stale_policy = values["stale_policy"]
     if stale_policy not in {"exclude", "show"}:
         raise ValueError("stale_policy must be exclude or show")
+    liquidity_policy = values["liquidity_policy"]
+    if liquidity_policy not in {"exclude", "show"}:
+        raise ValueError("liquidity_policy must be exclude or show")
 
     limit = values["limit"]
     if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
@@ -264,6 +269,7 @@ def load_config(argv: Sequence[str] = ()) -> ScannerConfig:
         show_all_pairs=_bool(values["show_all_pairs"], field="show_all_pairs"),
         show_unknown_fee=_bool(values["show_unknown_fee"], field="show_unknown_fee"),
         reference_notional_usd=reference_notional,
+        liquidity_policy=liquidity_policy,
         funding_time_tolerance=_optional_minutes(
             values["funding_time_tolerance_minutes"], field="funding_time_tolerance_minutes"
         ),

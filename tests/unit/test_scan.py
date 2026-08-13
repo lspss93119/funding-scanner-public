@@ -91,6 +91,10 @@ class SnapshotProvider:
         bulk_result: CollectionResult[FundingRate] | None = None,
         bulk_top_of_book_result: CollectionResult[TopOfBook] | None = None,
         order_book_error_instruments: frozenset[Instrument] = frozenset(),
+        top_bid_price: Decimal = Decimal("999"),
+        top_bid_amount: Decimal = Decimal("10"),
+        top_ask_price: Decimal = Decimal("1000"),
+        top_ask_amount: Decimal = Decimal("10"),
     ) -> None:
         self.venue = venue
         self.capabilities = ALL_CAPABILITIES if capabilities is None else capabilities
@@ -104,6 +108,10 @@ class SnapshotProvider:
         self.bulk_result = bulk_result
         self.bulk_top_of_book_result = bulk_top_of_book_result
         self.order_book_error_instruments = order_book_error_instruments
+        self.top_bid_price = top_bid_price
+        self.top_bid_amount = top_bid_amount
+        self.top_ask_price = top_ask_price
+        self.top_ask_amount = top_ask_amount
         self.calls: list[str] = []
         self.single_funding_requests: list[Instrument] = []
         self.bulk_funding_requests: list[tuple[Instrument, ...]] = []
@@ -181,10 +189,10 @@ class SnapshotProvider:
             data=tuple(
                 TopOfBook(
                     instrument=instrument,
-                    bid_price=Decimal("999"),
-                    bid_amount=Decimal("10"),
-                    ask_price=Decimal("1000"),
-                    ask_amount=Decimal("10"),
+                    bid_price=self.top_bid_price,
+                    bid_amount=self.top_bid_amount,
+                    ask_price=self.top_ask_price,
+                    ask_amount=self.top_ask_amount,
                     received_at=self.market_received_at,
                 )
                 for instrument in requested
@@ -202,8 +210,8 @@ class SnapshotProvider:
             raise RuntimeError(f"{self.venue} order book unavailable")
         return OrderBook(
             instrument=instrument,
-            bids=(OrderBookLevel(price=Decimal("999"), amount=Decimal("10")),),
-            asks=(OrderBookLevel(price=Decimal("1000"), amount=Decimal("10")),),
+            bids=(OrderBookLevel(price=self.top_bid_price, amount=self.top_bid_amount),),
+            asks=(OrderBookLevel(price=self.top_ask_price, amount=self.top_ask_amount),),
             exchange_timestamp=self.market_received_at,
             received_at=self.market_received_at,
         )
@@ -362,19 +370,21 @@ def registry_with_providers(
 
 
 @pytest.mark.asyncio
-async def test_scan_evaluates_freshness_after_snapshot_collection() -> None:
-    started_at = AS_OF
-    received_at = AS_OF + timedelta(seconds=1)
+async def test_scan_uses_phase_specific_freshness_timestamps() -> None:
+    funding_received_at = AS_OF + timedelta(seconds=1)
     funding_as_of = AS_OF + timedelta(seconds=2)
-    enrichment_as_of = AS_OF + timedelta(seconds=3)
+    market_received_at = AS_OF + timedelta(seconds=12)
+    enrichment_as_of = AS_OF + timedelta(seconds=13)
     clock = CollectionTimeline(
         funding_as_of=funding_as_of,
         enrichment_as_of=enrichment_as_of,
     )
     engine = scan_engine_with_fake_registry(
         config_with(show_unknown_fee=True),
-        received_at=received_at,
-        next_funding_at=received_at + timedelta(hours=8),
+        received_at=funding_received_at,
+        funding_received_at=funding_received_at,
+        market_received_at=market_received_at,
+        next_funding_at=funding_received_at + timedelta(hours=8),
         clock=clock,
     )
 
@@ -384,9 +394,102 @@ async def test_scan_evaluates_freshness_after_snapshot_collection() -> None:
     assert clock.calls[-1] == enrichment_as_of
     assert result.as_of == funding_as_of
     assert result.ranked_opportunities
-    assert result.ranked_opportunities[0].is_fresh is True
-    assert result.ranked_opportunities[0].core.as_of == funding_as_of
-    assert started_at < received_at < funding_as_of < enrichment_as_of
+    opportunity = result.ranked_opportunities[0]
+    assert opportunity.is_fresh is True
+    assert opportunity.core.as_of == funding_as_of
+    assert opportunity.entry_basis == Decimal("-0.001")
+    assert opportunity.liquidity is LiquidityStatus.PASS
+    assert result.filter_counts["accepted"] == 1
+    assert "stale" not in result.filter_counts
+    assert funding_received_at < funding_as_of < market_received_at < enrichment_as_of
+
+
+@pytest.mark.asyncio
+async def test_scan_excludes_funding_stale_at_funding_phase() -> None:
+    funding_received_at = AS_OF
+    funding_as_of = AS_OF + timedelta(seconds=11)
+    enrichment_as_of = AS_OF + timedelta(seconds=12)
+    clock = CollectionTimeline(
+        funding_as_of=funding_as_of,
+        enrichment_as_of=enrichment_as_of,
+    )
+    engine = scan_engine_with_fake_registry(
+        config_with(show_unknown_fee=True),
+        received_at=funding_received_at,
+        funding_received_at=funding_received_at,
+        clock=clock,
+    )
+
+    result = await engine.scan(btc_common_universe())
+
+    assert result.ranked_opportunities == ()
+    assert result.usable_count == 0
+
+
+@pytest.mark.asyncio
+async def test_scan_show_policy_marks_funding_stale_at_funding_phase() -> None:
+    funding_received_at = AS_OF
+    funding_as_of = AS_OF + timedelta(seconds=11)
+    market_received_at = AS_OF + timedelta(seconds=12)
+    enrichment_as_of = AS_OF + timedelta(seconds=13)
+    clock = CollectionTimeline(
+        funding_as_of=funding_as_of,
+        enrichment_as_of=enrichment_as_of,
+    )
+    config = config_with(
+        show_unknown_fee=True,
+        stale_policy="show",
+        liquidity_policy="show",
+    )
+    engine = scan_engine_with_fake_registry(
+        config,
+        received_at=funding_received_at,
+        funding_received_at=funding_received_at,
+        market_received_at=market_received_at,
+        clock=clock,
+    )
+
+    result = await engine.scan(btc_common_universe())
+
+    assert len(result.ranked_opportunities) == 1
+    opportunity = result.ranked_opportunities[0]
+    assert opportunity.is_fresh is False
+    assert opportunity.entry_basis == Decimal("-0.001")
+    assert opportunity.liquidity is LiquidityStatus.PASS
+
+
+@pytest.mark.asyncio
+async def test_scan_reports_market_stale_as_unknown_liquidity() -> None:
+    funding_received_at = AS_OF + timedelta(seconds=1)
+    funding_as_of = AS_OF + timedelta(seconds=2)
+    market_received_at = AS_OF + timedelta(seconds=2)
+    enrichment_as_of = AS_OF + timedelta(seconds=13)
+    clock = CollectionTimeline(
+        funding_as_of=funding_as_of,
+        enrichment_as_of=enrichment_as_of,
+    )
+    show_config = config_with(show_unknown_fee=True, liquidity_policy="show")
+    engine = scan_engine_with_fake_registry(
+        show_config,
+        received_at=funding_received_at,
+        funding_received_at=funding_received_at,
+        market_received_at=market_received_at,
+        clock=clock,
+    )
+
+    result = await engine.scan(btc_common_universe())
+
+    assert len(result.ranked_opportunities) == 1
+    opportunity = result.ranked_opportunities[0]
+    assert opportunity.is_fresh is True
+    assert opportunity.entry_basis is None
+    assert opportunity.liquidity is LiquidityStatus.UNKNOWN
+
+    filtered = filter_and_rank([opportunity], config_with())
+
+    assert filtered.ranked == ()
+    assert filtered.filter_counts["liquidity_unknown"] == 1
+    assert "stale" not in filtered.filter_counts
 
 
 @pytest.mark.asyncio
@@ -671,7 +774,7 @@ async def test_scan_retains_partial_bulk_top_of_book_errors() -> None:
     registry.register(hyperliquid)
     engine = ScanEngine(
         registry,
-        config_with(show_unknown_fee=True, show_all_pairs=True),
+        config_with(show_unknown_fee=True, show_all_pairs=True, liquidity_policy="show"),
         clock=lambda: AS_OF + timedelta(seconds=1),
     )
 
@@ -712,7 +815,7 @@ async def test_scan_keeps_other_fallback_order_books_after_one_failure() -> None
     registry.register(hyperliquid)
     engine = ScanEngine(
         registry,
-        config_with(show_unknown_fee=True, show_all_pairs=True),
+        config_with(show_unknown_fee=True, show_all_pairs=True, liquidity_policy="show"),
         clock=lambda: AS_OF + timedelta(seconds=1),
     )
 
@@ -801,7 +904,7 @@ async def test_scan_fails_closed_for_future_market_snapshot() -> None:
         enrichment_as_of=AS_OF + timedelta(seconds=2),
     )
     engine = scan_engine_with_fake_registry(
-        config_with(show_unknown_fee=True),
+        config_with(show_unknown_fee=True, liquidity_policy="show"),
         received_at=AS_OF,
         market_received_at=AS_OF + timedelta(seconds=3),
         clock=clock,
@@ -841,6 +944,121 @@ async def test_basis_and_liquidity_do_not_change_core_net_edge() -> None:
     assert opportunity.liquidity is LiquidityStatus.PASS
     assert opportunity.core.gross_edge == Decimal("0.008")
     assert opportunity.core.estimated_fee_adjusted_edge == Decimal("0.006")
+
+
+def test_filter_and_rank_admits_liquidity_pass_by_default() -> None:
+    opportunity = _manual_enriched(Decimal("0.006"), symbol="BTC")
+
+    filtered = filter_and_rank([opportunity], config_with())
+
+    assert len(filtered.ranked) == 1
+    assert filtered.ranked[0].core == opportunity.core
+    assert filtered.ranked[0].liquidity is LiquidityStatus.PASS
+    assert filtered.filter_counts["accepted"] == 1
+
+
+def test_filter_and_rank_excludes_liquidity_fail_on_long_side() -> None:
+    opportunity = _manual_enriched(
+        Decimal("0.006"),
+        symbol="BTC",
+        liquidity=LiquidityStatus.FAIL,
+        long_notional=Decimal("4999"),
+        short_notional=Decimal("10000"),
+    )
+
+    filtered = filter_and_rank([opportunity], config_with())
+
+    assert filtered.ranked == ()
+    assert filtered.filter_counts["liquidity_below_reference"] == 1
+
+
+def test_filter_and_rank_excludes_liquidity_fail_on_short_side() -> None:
+    opportunity = _manual_enriched(
+        Decimal("0.006"),
+        symbol="BTC",
+        liquidity=LiquidityStatus.FAIL,
+        long_notional=Decimal("10000"),
+        short_notional=Decimal("4999"),
+    )
+
+    filtered = filter_and_rank([opportunity], config_with())
+
+    assert filtered.ranked == ()
+    assert filtered.filter_counts["liquidity_below_reference"] == 1
+
+
+@pytest.mark.asyncio
+async def test_scan_accepts_exact_reference_notional_threshold() -> None:
+    registry = ProviderRegistry()
+    binance = SnapshotProvider(
+        "binance",
+        instrument("binance"),
+        top_ask_price=Decimal("1000"),
+        top_ask_amount=Decimal("5"),
+    )
+    hyperliquid = SnapshotProvider(
+        "hyperliquid",
+        instrument("hyperliquid"),
+        top_bid_price=Decimal("1000"),
+        top_bid_amount=Decimal("5"),
+    )
+    registry.register(binance)
+    registry.register(hyperliquid)
+    engine = ScanEngine(registry, config_with(), clock=lambda: AS_OF)
+
+    result = await engine.scan(btc_common_universe())
+
+    assert len(result.ranked_opportunities) == 1
+    opportunity = result.ranked_opportunities[0]
+    assert opportunity.liquidity is LiquidityStatus.PASS
+    assert opportunity.long_top_level_usd_notional == Decimal("5000")
+    assert opportunity.short_top_level_usd_notional == Decimal("5000")
+
+
+def test_filter_and_rank_excludes_unknown_liquidity_by_default() -> None:
+    opportunity = _manual_enriched(
+        Decimal("0.006"), symbol="BTC", liquidity=LiquidityStatus.UNKNOWN
+    )
+
+    filtered = filter_and_rank([opportunity], config_with())
+
+    assert filtered.ranked == ()
+    assert filtered.filter_counts["liquidity_unknown"] == 1
+
+
+def test_zero_reference_notional_does_not_disable_unknown_gate() -> None:
+    opportunity = _manual_enriched(
+        Decimal("0.006"), symbol="BTC", liquidity=LiquidityStatus.UNKNOWN
+    )
+
+    filtered = filter_and_rank([opportunity], config_with(reference_notional_usd=Decimal("0")))
+
+    assert filtered.ranked == ()
+    assert filtered.filter_counts["liquidity_unknown"] == 1
+
+
+def test_filter_and_rank_show_policy_preserves_liquidity_fail() -> None:
+    opportunity = _manual_enriched(Decimal("0.006"), symbol="BTC", liquidity=LiquidityStatus.FAIL)
+
+    filtered = filter_and_rank([opportunity], config_with(liquidity_policy="show"))
+
+    assert len(filtered.ranked) == 1
+    assert filtered.ranked[0].core == opportunity.core
+    assert filtered.ranked[0].liquidity is LiquidityStatus.FAIL
+    assert "liquidity_below_reference" not in filtered.filter_counts
+
+
+def test_filter_and_rank_show_policy_preserves_liquidity_unknown() -> None:
+    opportunity = _manual_enriched(
+        Decimal("0.006"), symbol="BTC", liquidity=LiquidityStatus.UNKNOWN
+    )
+
+    filtered = filter_and_rank([opportunity], config_with(liquidity_policy="show"))
+
+    assert len(filtered.ranked) == 1
+    assert filtered.ranked[0].core == opportunity.core
+    assert filtered.ranked[0].liquidity is LiquidityStatus.UNKNOWN
+    assert "liquidity_unknown" not in filtered.filter_counts
 
 
 def test_filter_and_rank_puts_unknown_fees_after_numeric_edges() -> None:
@@ -915,7 +1133,7 @@ async def test_non_default_refresh_interval_is_used_for_finder_freshness() -> No
 
 @pytest.mark.asyncio
 async def test_snapshot_failure_is_reported_without_reusing_previous_data() -> None:
-    config = config_with(show_unknown_fee=True)
+    config = config_with(show_unknown_fee=True, liquidity_policy="show")
     engine = scan_engine_with_fake_registry(
         config,
         error_operations={("hyperliquid", "fetch_top_of_books")},
@@ -937,6 +1155,9 @@ def _manual_enriched(
         timedelta(hours=1),
     ),
     settlements: tuple[str, str] = ("USDT", "USDT"),
+    liquidity: LiquidityStatus = LiquidityStatus.PASS,
+    long_notional: Decimal = Decimal("10000"),
+    short_notional: Decimal = Decimal("10000"),
 ) -> EnrichedOpportunity:
     left = instrument("binance", base=symbol, settlement=settlements[0])
     right = instrument("hyperliquid", base=symbol, settlement=settlements[1])
@@ -992,11 +1213,11 @@ def _manual_enriched(
     return EnrichedOpportunity(
         core=core,
         entry_basis=Decimal("-0.001"),
-        liquidity=LiquidityStatus.PASS,
+        liquidity=liquidity,
         long_best_price=Decimal("1000"),
         short_best_price=Decimal("999"),
-        long_top_level_usd_notional=Decimal("10000"),
-        short_top_level_usd_notional=Decimal("10000"),
+        long_top_level_usd_notional=long_notional,
+        short_top_level_usd_notional=short_notional,
         is_fresh=True,
         is_high_edge=False,
     )

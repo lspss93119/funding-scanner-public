@@ -513,7 +513,8 @@ def _enrich(
     *,
     level_one: Mapping[Instrument, _LevelOne],
     freshness_policy: FreshnessPolicy,
-    as_of: datetime,
+    funding_as_of: datetime,
+    market_as_of: datetime,
     reference_notional: Decimal,
 ) -> EnrichedOpportunity:
     long_instrument = opportunity.long_funding.instrument
@@ -521,13 +522,21 @@ def _enrich(
     long_snapshot = level_one.get(long_instrument)
     short_snapshot = level_one.get(short_instrument)
 
-    long_fresh = _is_fresh(freshness_policy, opportunity.long_funding.received_at, as_of)
-    short_fresh = _is_fresh(freshness_policy, opportunity.short_funding.received_at, as_of)
+    long_fresh = _is_fresh(
+        freshness_policy,
+        opportunity.long_funding.received_at,
+        funding_as_of,
+    )
+    short_fresh = _is_fresh(
+        freshness_policy,
+        opportunity.short_funding.received_at,
+        funding_as_of,
+    )
     long_snapshot_fresh = long_snapshot is not None and _is_fresh(
-        freshness_policy, long_snapshot.received_at, as_of
+        freshness_policy, long_snapshot.received_at, market_as_of
     )
     short_snapshot_fresh = short_snapshot is not None and _is_fresh(
-        freshness_policy, short_snapshot.received_at, as_of
+        freshness_policy, short_snapshot.received_at, market_as_of
     )
     long_ask = (
         long_snapshot.ask_price if long_snapshot_fresh and long_snapshot is not None else None
@@ -544,14 +553,14 @@ def _enrich(
         side="ask",
         instrument=long_instrument,
         policy=freshness_policy,
-        as_of=as_of,
+        as_of=market_as_of,
     )
     short_notional = _top_level_notional(
         short_snapshot,
         side="bid",
         instrument=short_instrument,
         policy=freshness_policy,
-        as_of=as_of,
+        as_of=market_as_of,
     )
     if long_notional is None or short_notional is None:
         liquidity = LiquidityStatus.UNKNOWN
@@ -568,9 +577,9 @@ def _enrich(
         short_best_price=short_bid,
         long_top_level_usd_notional=long_notional,
         short_top_level_usd_notional=short_notional,
-        # Core funding freshness controls opportunity admission. Missing or stale
-        # enrichment remains visibly unavailable rather than becoming a stale
-        # funding candidate or being replaced with a previous snapshot.
+        # Funding freshness is evaluated at the end of funding collection. Market
+        # freshness is represented by unavailable basis/liquidity below instead
+        # of retroactively making the funding pair stale.
         is_fresh=long_fresh and short_fresh,
         is_high_edge=False,
     )
@@ -635,6 +644,14 @@ def filter_and_rank(
         if config.stale_policy == "exclude" and not opportunity.is_fresh:
             counts["stale"] += 1
             continue
+
+        if config.liquidity_policy == "exclude":
+            if opportunity.liquidity is LiquidityStatus.FAIL:
+                counts["liquidity_below_reference"] += 1
+                continue
+            if opportunity.liquidity is LiquidityStatus.UNKNOWN:
+                counts["liquidity_unknown"] += 1
+                continue
         accepted.append(opportunity)
 
     accepted.sort(key=_rank_key)
@@ -709,11 +726,11 @@ class ScanEngine:
                 candidate_instruments,
                 clock=self.clock,
             )
-            enrichment_as_of = self.clock()
+            market_as_of = self.clock()
         else:
             empty_result = _empty_collection_result(funding_as_of)
             level_one_result = cast(CollectionResult[_LevelOne], empty_result)
-            enrichment_as_of = funding_as_of
+            market_as_of = funding_as_of
 
         level_one = {snapshot.instrument: snapshot for snapshot in level_one_result.data}
         enriched = tuple(
@@ -721,7 +738,8 @@ class ScanEngine:
                 opportunity,
                 level_one=level_one,
                 freshness_policy=configured_freshness,
-                as_of=enrichment_as_of,
+                funding_as_of=funding_as_of,
+                market_as_of=market_as_of,
                 reference_notional=self.config.reference_notional_usd,
             )
             for opportunity in opportunities
@@ -729,7 +747,7 @@ class ScanEngine:
         filtered = filter_and_rank(enriched, self.config)
         return ScanResult(
             # Keep the public scan timestamp aligned with the funding finder.
-            # Enrichment is intentionally evaluated at its later local timestamp.
+            # Funding and market enrichment retain their phase-specific timestamps.
             as_of=funding_as_of,
             common_universe_count=len(universe.symbols),
             usable_count=len(filtered.ranked),

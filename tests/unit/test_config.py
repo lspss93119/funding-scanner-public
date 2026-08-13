@@ -48,6 +48,8 @@ def test_defaults_do_not_invent_fee_overrides() -> None:
     assert config.min_net_edge == Decimal("0")
     assert config.high_edge_threshold == Decimal("0.001")
     assert config.show_unknown_fee is True
+    assert config.liquidity_policy == "exclude"
+    assert config.reference_notional_usd == Decimal("5000")
     assert config.fee_overrides == {}
     assert config.history.enabled is False
 
@@ -92,6 +94,15 @@ def test_toml_financial_values_are_decimal_and_fee_overrides_are_read_only(
         config.fee_overrides["hyperliquid"] = Decimal("0.001")  # type: ignore[index]
 
 
+def test_toml_liquidity_policy_can_show_diagnostic_candidates(tmp_path: Path) -> None:
+    config_path = tmp_path / "config.toml"
+    config_path.write_text("liquidity_policy = 'show'\n", encoding="utf-8")
+
+    config = load_config(["--config", str(config_path)])
+
+    assert config.liquidity_policy == "show"
+
+
 def test_invalid_decimal_and_interval_values_are_rejected(tmp_path: Path) -> None:
     config_path = tmp_path / "invalid.toml"
     config_path.write_text(
@@ -115,6 +126,14 @@ def test_invalid_limits_enum_and_negative_values_are_rejected(tmp_path: Path) ->
     )
 
     with pytest.raises(ValueError):
+        load_config(["--config", str(config_path)])
+
+
+def test_invalid_liquidity_policy_is_rejected(tmp_path: Path) -> None:
+    config_path = tmp_path / "invalid.toml"
+    config_path.write_text("liquidity_policy = 'ignore'\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="liquidity_policy must be exclude or show"):
         load_config(["--config", str(config_path)])
 
 

@@ -2,8 +2,8 @@
 
 `funding-scanner` is a read-only terminal consumer of the public
 `trading-core` provider contracts. It compares normalized perpetual funding
-observations, shows entry basis and best-level liquidity as separate context,
-and never submits orders, accepts RFQs, transfers funds, or requires API keys.
+observations, applies a top-of-book reference-liquidity admission policy, and
+never submits orders, accepts RFQs, transfers funds, or requires API keys.
 
 ## Local setup
 
@@ -31,11 +31,23 @@ bypasses only that preflight; it does not fabricate data.
 ## Configuration
 
 The application defaults are 10 seconds between scans, 30 minutes between
-metadata-universe refreshes, an 8-hour comparison horizon, compact output,
-and a reference notional of 5000 USD-equivalent. Runtime scheduling always
-uses the configured `refresh_interval_seconds` and
+metadata-universe refreshes, an 8-hour comparison horizon, compact output, a
+reference notional of 5000 USD-equivalent, and
+`liquidity_policy = "exclude"`. Runtime scheduling always uses the configured
+`refresh_interval_seconds` and
 `market_refresh_interval_minutes`; those values are not hard-coded into the
 loop.
+
+Reference liquidity is an admission gate for each candidate: the long leg's
+best ask price multiplied by its best ask base-asset amount and the short
+leg's best bid price multiplied by its best bid base-asset amount must each be
+at least `reference_notional_usd`. `PASS` candidates are admitted by default;
+`FAIL` candidates are excluded and counted as `liquidity_below_reference`,
+while `UNKNOWN` candidates are excluded and counted as `liquidity_unknown`.
+Set `liquidity_policy = "show"` for diagnostic output that preserves all three
+statuses. `reference_notional_usd = 0` is a valid threshold, not a disable
+switch. This is a best-level top-of-book check, not a full-depth liquidity
+claim.
 
 The MVP freshness window is exactly one configured scan refresh interval:
 `FreshnessPolicy(max_age=config.refresh_interval)`. It does not add a second
@@ -43,8 +55,13 @@ The MVP freshness window is exactly one configured scan refresh interval:
 request is missing for that scan; the scanner never reuses an older data
 snapshot.
 
+Funding freshness is evaluated at completion of the funding collection phase.
+Market-enrichment freshness is evaluated at completion of the enrichment phase.
+Later enrichment latency does not retroactively stale funding observations.
+
 The scanner pipeline is `catalog → scanner eligibility → common universe →
-bulk funding → finder → candidate enrichment`. Eligibility keeps perpetual
+bulk funding → finder → candidate enrichment → liquidity admission`.
+Eligibility keeps perpetual
 instruments unless the canonical provider explicitly reports
 `is_active=False`; `is_active=True` and unknown `None` remain eligible.
 Explicitly inactive instruments are excluded before cross-venue matching, so
