@@ -116,6 +116,34 @@ History receives every post-filter, post-ranking opportunity before terminal
 display truncation and stores structured Decimal/datetime values as JSON-safe
 strings or numbers.
 
+## Raw market recorder
+
+`funding-recorder` is a separate low-frequency, read-only process for building
+raw quote history. It refreshes the common eligible Binance/Hyperliquid
+perpetual universe and records one canonical level-one observation per
+instrument at the default `HH:05 UTC` hourly schedule:
+
+```bash
+funding-recorder
+funding-recorder --once --database /tmp/market-history-test.duckdb
+```
+
+The default DuckDB file is `data/market-history.duckdb`. An optional TOML
+section can override recorder-only settings without changing scanner strategy
+defaults:
+
+```toml
+[recorder]
+database_path = "data/market-history.duckdb"
+sample_minute_utc = 5
+```
+
+The recorder stores only instrument metadata, raw bid/ask observations, and
+collection errors. Decimal market values are persisted as exact strings;
+derived basis, spread, funding, liquidity, and strategy fields are not stored.
+It does not collect funding history, use `HistoryWriter`, or submit any
+authenticated or trading request.
+
 ## Network-free verification
 
 The default test suite uses deterministic fake public providers and does not

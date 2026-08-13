@@ -7,3 +7,5 @@ build/
 dist/
 *.egg-info/
 *.whl
+data/market-history.duckdb
+data/market-history.duckdb.*
